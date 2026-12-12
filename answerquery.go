@@ -9,15 +9,19 @@ import (
 
 // AnswerQueryRequest is the request body for AnswerQuery.
 type AnswerQueryRequest struct {
-	// Query is the question to answer.
+	// Query is the natural-language question to answer. The service accepts up
+	// to 2,000 Unicode characters, not bytes. The client does not truncate it.
 	Query string `json:"query" yaml:"query"`
-	// Filter restricts the documents used to answer the query. Field names use
-	// snake_case, independently of the JSON field names. Examples:
+	// Filter is an optional expression that restricts the documents used to
+	// answer the query. The client passes it verbatim, including uri wildcards
+	// with = and !=. Field names use snake_case. Examples:
 	//
 	//	data_source = "docs.cloud.google.com"
 	//	content_length_bytes < 50000
 	//	update_time >= "2025-01-22T00:00:00Z"
 	//	uri = "https://docs.cloud.google.com/release-notes"
+	//	uri = "https://docs.cloud.google.com/bigquery/*"
+	//	uri != "https://docs.cloud.google.com/bigquery/*"
 	//
 	// An empty value is omitted and leaves filtering to the service default.
 	// The service rejects a filter longer than 500 characters.

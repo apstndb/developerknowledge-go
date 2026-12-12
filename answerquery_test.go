@@ -138,6 +138,32 @@ func TestAnswerQuery(t *testing.T) {
 	}
 }
 
+func TestAnswerQueryPreservesUnicodeQueryAndWildcardFilter(t *testing.T) {
+	t.Parallel()
+
+	want := AnswerQueryRequest{
+		Query:  strings.Repeat("界", 2000),
+		Filter: `uri != "https://docs.cloud.google.com/bigquery/*"`,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var got AnswerQueryRequest
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if got != want {
+			t.Errorf("query preserved = %v; filter = %q, want %q", got.Query == want.Query, got.Filter, want.Filter)
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+
+	client := &Client{BaseURL: server.URL + "/v1", HTTPClient: server.Client()}
+	req := want
+	if _, err := client.AnswerQuery(context.Background(), &req); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAnswerQueryOmitsEmptyFilter(t *testing.T) {
 	t.Parallel()
 
