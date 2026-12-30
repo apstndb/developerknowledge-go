@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 )
 
@@ -137,7 +138,8 @@ func (c *Client) batchGetDocuments(
 	}
 	cfg.setQueryParams(params)
 
-	body, err := c.DoGet(ctx, c.baseURL()+"/documents:batchGet?"+params.Encode())
+	reqURL := c.baseURL() + "/documents:batchGet?" + params.Encode()
+	body, err := c.doAPIRequest(ctx, http.MethodGet, reqURL, nil, "", len(names))
 	if err != nil {
 		return nil, err
 	}

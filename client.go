@@ -41,6 +41,8 @@ type AuthMode int
 const (
 	AuthPreferAPIKey AuthMode = iota
 	AuthRequireADC
+	// AuthAnonymous skips both API key and ADC discovery for public reads.
+	AuthAnonymous
 )
 
 type TokenSourceFunc func(context.Context, ...string) (oauth2.TokenSource, error)
@@ -82,22 +84,30 @@ func APIKeyFromEnv() string {
 }
 
 // NewAuthenticatedHTTPClient prefers an environment API key unless ADC is
-// required. Initial requests are restricted to AuthConfig.AllowedOrigin, which
+// required or AuthAnonymous is selected. Anonymous mode returns an empty
+// key and accepts only credential-free GETs without consulting ADC.
+// Requests use AuthConfig.AllowedOrigin, which
 // defaults to DefaultV1BaseURL, and redirects must remain on that origin.
 func NewAuthenticatedHTTPClient(ctx context.Context, cfg AuthConfig) (*http.Client, string, error) {
-	if cfg.Mode != AuthRequireADC {
-		if apiKey := APIKeyFromEnv(); apiKey != "" {
-			origin, err := authAllowedOrigin(cfg)
-			if err != nil {
-				return nil, "", err
-			}
-			client := &http.Client{
-				Transport: &originGuardTransport{Base: http.DefaultTransport, Origin: origin},
-				Timeout:   cfg.Timeout,
-			}
-			client.CheckRedirect = sameOriginRedirectPolicy(client.CheckRedirect)
-			return client, apiKey, nil
+	var key string
+	switch cfg.Mode {
+	case AuthPreferAPIKey:
+		key = APIKeyFromEnv()
+	case AuthRequireADC, AuthAnonymous:
+	default:
+		return nil, "", fmt.Errorf("unknown authentication mode %d", cfg.Mode)
+	}
+	if key != "" || cfg.Mode == AuthAnonymous {
+		origin, err := authAllowedOrigin(cfg)
+		if err != nil {
+			return nil, "", err
 		}
+		client := &http.Client{
+			Transport:     &originGuardTransport{Base: http.DefaultTransport, Origin: origin, anonymous: cfg.Mode == AuthAnonymous},
+			Timeout:       cfg.Timeout,
+			CheckRedirect: sameOriginRedirectPolicy(nil),
+		}
+		return client, key, nil
 	}
 
 	client, err := NewADCHTTPClient(ctx, cfg)
@@ -221,6 +231,9 @@ func resolveADCCredentials(
 // requests are restricted to AuthConfig.AllowedOrigin, which defaults to
 // DefaultV1BaseURL, and redirects must remain on that origin.
 func NewADCHTTPClient(ctx context.Context, cfg AuthConfig) (*http.Client, error) {
+	if cfg.Mode != AuthPreferAPIKey && cfg.Mode != AuthRequireADC {
+		return nil, fmt.Errorf("authentication mode %d cannot be used with the ADC constructor", cfg.Mode)
+	}
 	origin, err := authAllowedOrigin(cfg)
 	if err != nil {
 		return nil, err
@@ -329,8 +342,9 @@ type QuotaProjectTransport struct {
 }
 
 type originGuardTransport struct {
-	Base   http.RoundTripper
-	Origin *url.URL
+	Base      http.RoundTripper
+	Origin    *url.URL
+	anonymous bool
 }
 
 func (t *originGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -338,11 +352,44 @@ func (t *originGuardTransport) RoundTrip(req *http.Request) (*http.Response, err
 		closeRequestBody(req)
 		return nil, err
 	}
+	if t.anonymous {
+		if err := validateAnonymousRead(req); err != nil {
+			closeRequestBody(req)
+			return nil, err
+		}
+	}
 	base := t.Base
 	if base == nil {
 		base = http.DefaultTransport
 	}
 	return base.RoundTrip(req)
+}
+
+// Check at the transport boundary so redirects and keys supplied separately
+// through Client.APIKey cannot turn an anonymous read into a billed request.
+func validateAnonymousRead(req *http.Request) error {
+	if req.Method != http.MethodGet {
+		return errors.New("anonymous access only supports GET requests")
+	}
+	for _, headers := range []http.Header{req.Header, req.Trailer} {
+		for name := range headers {
+			switch strings.ToLower(name) {
+			case "authorization", "x-goog-api-key", "x-goog-user-project", "cookie":
+				return errors.New("credential header not allowed for anonymous access")
+			}
+		}
+	}
+	params, err := url.ParseQuery(req.URL.RawQuery)
+	if err != nil {
+		return errors.New("invalid anonymous request query")
+	}
+	for name := range params {
+		switch strings.ToLower(name) {
+		case "key", "access_token", "oauth_token":
+			return errors.New("credential parameter not allowed for anonymous access")
+		}
+	}
+	return nil
 }
 
 func (t *originGuardTransport) CloseIdleConnections() {
@@ -410,6 +457,7 @@ func (e *APIError) Error() string {
 }
 
 type RateLimitError struct {
+	// RetryAfter is the longer of Retry-After and google.rpc.RetryInfo.retryDelay.
 	RetryAfter time.Duration
 }
 
@@ -449,43 +497,60 @@ func ParseRetryAfter(resp *http.Response) time.Duration {
 
 func CheckResponse(resp *http.Response) ([]byte, error) {
 	reader := io.Reader(resp.Body)
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	failed := resp.StatusCode < 200 || resp.StatusCode >= 300
+	if failed {
 		reader = io.LimitReader(resp.Body, maxErrorBodyBytes)
 	}
 	body, readErr := io.ReadAll(reader)
 	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests {
-		// Classify 429 before requiring a complete body. A proxy can close
-		// an overloaded response after the status and Retry-After are known;
-		// dropping those makes the retry loop and errors.As miss the rate limit.
-		rlErr := &RateLimitError{RetryAfter: ParseRetryAfter(resp)}
-		if readErr != nil {
-			return nil, errors.Join(rlErr, readErr)
-		}
-		return nil, rlErr
-	}
 	if readErr != nil {
+		// Even an interrupted 429 response carries a status and may carry
+		// Retry-After. Do not require a complete body to preserve either.
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, errors.Join(&RateLimitError{RetryAfter: ParseRetryAfter(resp)}, readErr)
+		}
 		return nil, readErr
 	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var apiErr struct {
-			Error struct {
-				Message string `json:"message"`
-				Status  string `json:"status"`
-			} `json:"error"`
-		}
-		if json.Unmarshal(body, &apiErr) == nil && apiErr.Error.Message != "" {
-			return nil, &APIError{Code: resp.StatusCode, Status: apiErr.Error.Status, Message: apiErr.Error.Message}
-		}
-		return nil, &APIError{Code: resp.StatusCode, Message: string(body)}
+	if !failed {
+		return body, nil
 	}
 
-	return body, nil
+	var envelope struct {
+		Error struct {
+			Message string          `json:"message"`
+			Status  string          `json:"status"`
+			Details json.RawMessage `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Error.Message == "" {
+		envelope.Error.Message = string(body)
+		envelope.Error.Status = ""
+	}
+	info, delay := rpcDetails(envelope.Error.Details)
+	var cause error
+	if resp.StatusCode == http.StatusTooManyRequests {
+		cause = &RateLimitError{RetryAfter: max(ParseRetryAfter(resp), delay)}
+	} else {
+		cause = &APIError{Code: resp.StatusCode, Status: envelope.Error.Status, Message: envelope.Error.Message}
+	}
+	if info != nil {
+		info.cause = cause
+		return nil, info
+	}
+	return nil, cause
 }
 
 type Waiter interface {
 	Wait(context.Context) error
+}
+
+// BatchWaiter opts in to per-document pacing. For each typed batchGet
+// attempt (including retries and split batches), WaitBatch replaces Wait
+// and receives the number of requested names, including duplicates.
+// Other requests and ordinary Waiters still use one Wait per attempt.
+type BatchWaiter interface {
+	Waiter
+	WaitBatch(ctx context.Context, names int) error
 }
 
 type Client struct {
@@ -706,9 +771,13 @@ func (c *Client) verboseWriter() io.Writer {
 	return os.Stderr
 }
 
-// DoAPIRequest sends an authenticated API request. reqURL must be absolute and
+// DoAPIRequest sends an API request. reqURL must be absolute and
 // share an origin with BaseURL; redirects to another origin are rejected.
 func (c *Client) DoAPIRequest(ctx context.Context, method, reqURL string, body []byte, contentType string) ([]byte, error) {
+	return c.doAPIRequest(ctx, method, reqURL, body, contentType, 0)
+}
+
+func (c *Client) doAPIRequest(ctx context.Context, method, reqURL string, body []byte, contentType string, batchSize int) ([]byte, error) {
 	httpClient, err := c.requestHTTPClient(reqURL)
 	if err != nil {
 		return nil, err
@@ -719,7 +788,11 @@ func (c *Client) DoAPIRequest(ctx context.Context, method, reqURL string, body [
 	var retryErr error
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if c.Limiter != nil {
+		if batch, ok := c.Limiter.(BatchWaiter); ok && batchSize > 0 {
+			if err := batch.WaitBatch(ctx, batchSize); err != nil {
+				return nil, err
+			}
+		} else if c.Limiter != nil {
 			if err := c.Limiter.Wait(ctx); err != nil {
 				return nil, err
 			}
@@ -760,6 +833,11 @@ func (c *Client) DoAPIRequest(ctx context.Context, method, reqURL string, body [
 			wait := backoff
 			if rlErr.RetryAfter > 0 {
 				wait = rlErr.RetryAfter
+			}
+			// A daily window can yield a delay of hours. Stop rather than
+			// shortening the server's minimum or blocking indefinitely.
+			if wait > time.Minute && rlErr.RetryAfter > 0 {
+				return nil, err
 			}
 			if c.Verbose {
 				_, _ = fmt.Fprintf(c.verboseWriter(), "Rate limited, retrying after %v...\n", wait)

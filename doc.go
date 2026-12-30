@@ -13,6 +13,18 @@
 // optional file is absent, standard ADC discovery continues; other path or
 // read errors are returned.
 //
+// To send unauthenticated requests without credential discovery, set
+// [AuthConfig].Mode to [AuthAnonymous] when calling [NewAuthenticatedHTTPClient].
+// This returns a guarded HTTP client for GETs and an empty API key without
+// probing for API keys or ADC. Other modes never fall back to anonymous access.
+// The unauthenticated limits are shared by IP address, so local pacing with
+// [BatchWaiter] cannot account for other clients.
+//
+// For rate-limited responses, [RateLimitError].RetryAfter takes the longer
+// of the Retry-After header and google.rpc.RetryInfo.retryDelay. Delays over
+// one minute are returned to the caller instead of sleeping and retrying.
+// Use errors.As to inspect [ErrorInfo] when the server provides it.
+//
 // # Partial batch retrieval
 //
 // BatchGetDocumentsPartial chunks large input lists and bisects
